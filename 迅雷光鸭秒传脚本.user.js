@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         迅雷光鸭秒传脚本
 // @namespace    xunlei-guangya-flash
-// @version      2.4.33
+// @version      2.4.34
 // @description  三盘内容指纹秒传助手：在迅雷、光鸭、123 云盘之间互传文件，不下载、不上传完整文件。
 // @author       yabahubigmonster
 // @match        https://pan.xunlei.com/*
@@ -37,8 +37,9 @@
   'use strict';
 
   const LOG_PREFIX = '[迅雷光鸭秒传]';
-  const SCRIPT_VERSION = '2.4.33';   // 与 @version 同步，显示在面板标题，便于确认油猴实际加载的版本
+  const SCRIPT_VERSION = '2.4.34';   // 与 @version 同步，显示在面板标题，便于确认油猴实际加载的版本
   const DEBUG = false;   // true 时把诊断详情打到控制台（含文件名/哈希）；公开使用时保持 false
+  const DIAG = false;    // 指纹诊断：把"gcid 从哪来、像不像真 gcid、走了哪条通道"写进面板日志（测试版打开）
   const QUEUE_KEY = '__CROSS_PAN_FLASH_QUEUE_V1__';
   const GY_HDR_KEY = '__CROSS_PAN_GY_HEADERS__';             // 光鸭请求头覆盖（兜底，持久化）
   const GUANGYA_HOME = 'https://www.guangyapan.com/';
@@ -76,17 +77,28 @@
       enabled: true,       // 迅雷页读取勾选时自动算 CID（满血秒传的关键）
       blockSize: 20480,    // 每段 20KB
       smallLimit: 61440,   // < 60KB 直接整文件 SHA-1
-      delayMs: 200,        // 每个文件算完后的间隔，防风控
-      segDelayMs: 120,     // 同一文件三段 Range 之间的间隔
-      detailDelayMs: 600,  // 每个文件查详情前的间隔；20 个之后连续失败多半是查太快被限流
+      delayMs: 0,          // 已由 rate 令牌桶统一节流，这里保留字段仅为兼容旧配置
+      segDelayMs: 0,       // 三段 Range 改为并行，不再需要段间等待
+      detailDelayMs: 0,    // 已并入 rate 令牌桶
     },
     xunlei: {
       api: 'https://api-pan.xunlei.com/drive/v1/files',
       pageLimit: 100,
       maxPages: 20,
       pageDelayMs: 180,     // 翻页 / 逐个文件夹之间的间隔
-      detailDelayMs: 250,   // 逐个补详情的间隔，太小容易触发风控
+      detailDelayMs: 0,     // 已并入 rate 令牌桶（逐文件 sleep 太慢，改为全局限速）
       backoffMs: 800,       // API 失败重试的退避基数（×2 递增 + 抖动）
+    },
+    // 全局请求节流：所有迅雷详情 / Range 请求统一从这里领票
+    // 以前的写法是「每个文件固定 sleep 250~600ms + 全程串行」，200 个文件光等待就 1.3s/个；
+    // 现在改为令牌桶限速 + 并发池，吞吐提上来，风控风险靠降档兜。
+    rate: {
+      rps: 6,             // 每秒最多发几次「迅雷 API」请求（详情等）
+      rangeRps: 24,       // 每秒最多发几次「CDN Range」请求：不同域名、抗压更强，单文件要 3 段
+      concurrency: 4,     // 同时在跑的任务数
+      slowRps: 2,         // 撞到风控后降到的速率
+      coolMs: 900,        // 降档后的额外冷却
+      recoverAfter: 60,   // 连续成功多少次尝试回升一档
     },
   };
 
@@ -110,9 +122,33 @@
   const XL = {
     files: [], parentId: '', checked: new Set(), loading: false, busy: '', showAll: false, rowsOpen: false,
     cidRunning: false, cidPaused: false, cidPauseReason: '', abort: false,
-    cidCaptchaToken: '', cidCaptchaExpiresAt: 0,
+    cidCaptchaToken: '', cidCaptchaExpiresAt: 0, cidCaptchaRefreshing: null,
   };
   const XL_PROGRESS_KEY = '__CROSS_PAN_XL_PROGRESS_V1__';
+  // 指纹诊断计数器：用来回答"到底有没有真 gcid、hash 是不是被当成 gcid 用了"
+  const XL_DIAG = {
+    listHash: 0,        // 列表自带 gcid（没请求详情）
+    fromDetail: 0,      // 靠详情接口补到 gcid
+    srcGcid: 0,         // gcid 来自显式 gcid 字段（可信）
+    srcHash: 0,         // gcid 来自 hash 字段（形态像，但需交叉验证）
+    srcSha1: 0,         // 来自 sha1 字段（可疑）
+    srcNested: 0,       // 深层递归捞到的 40 位哈希（最可疑）
+    noGcid: 0,          // 补完仍拿不到
+    sizeMismatch: 0,    // 列表与详情 size 不一致
+    hashMismatch: 0,    // 列表 hash 与详情 hash 不一致（说明之前那个不是稳定指纹）
+    verified: 0,        // 详情 hash 与本地 gcid 一致（可放心碰撞）
+  };
+  function xlDiagSrc(src) {
+    if (src === 'gcid') XL_DIAG.srcGcid++;
+    else if (src === 'hash') XL_DIAG.srcHash++;
+    else if (src === 'sha1') XL_DIAG.srcSha1++;
+    else if (src === 'nested') XL_DIAG.srcNested++;
+  }
+  function xlDiagLine() {
+    const d = XL_DIAG;
+    return `gcid 来源：列表 ${d.listHash} / 详情 ${d.fromDetail}（gcid 字段 ${d.srcGcid}、hash 字段 ${d.srcHash}、sha1 ${d.srcSha1}、深层 ${d.srcNested}）`
+      + `；拿不到 ${d.noGcid}；与详情不一致 ${d.hashMismatch}；size 不一致 ${d.sizeMismatch}；详情已确认 ${d.verified}`;
+  }
   const GY = { capturedHeaders: {}, manualHeaders: {}, parentId: '', targetDirName: '', running: false, stopped: false,
     targetParentId: '', targetChosen: false,   // 用户显式选定的目标目录（优先级最高）
     lastImportTarget: null,
@@ -138,6 +174,76 @@
   function sleepJ(ms) {
     if (!ms) return Promise.resolve();
     return sleep(Math.max(0, Math.round(ms * (0.75 + Math.random() * 0.5))));
+  }
+
+  // ============================================================
+  // 全局请求节流（令牌桶）与并发池
+  // ------------------------------------------------------------
+  // 旧写法是「每个文件固定 sleep + 全程串行」，200 个文件的纯等待就 4 分多钟。
+  // 现在改为：并发若干 worker，每个请求前统一领票，速率由 rate.rps 控制；
+  // 撞到风控（命中限流/验证码）时自动降档，成功够多次再慢慢回升。
+  // ============================================================
+  const XL_RATE = {
+    rps: CONFIG.rate.rps,
+    nextAt: 0,        // 下一次允许发请求的时间戳
+    coolUntil: 0,     // 降档后的冷却截止
+    okStreak: 0,      // 连续成功计数
+    slowed: false,    // 是否处于降档状态
+  };
+
+  // 领一张票：用「计划时刻」自增保证全局均匀出票，并发 worker 也会自然排队
+  async function xlAcquire() {
+    const gap = Math.round(1000 / Math.max(1, XL_RATE.rps));
+    const now = Date.now();
+    const at = Math.max(now, XL_RATE.nextAt, XL_RATE.coolUntil);
+    XL_RATE.nextAt = at + Math.round(gap * (0.85 + Math.random() * 0.3));
+    const wait = at - now;
+    if (wait > 0) await sleep(wait);
+  }
+
+  // Range 走 CDN（不是 API 域名），单独一个更宽的桶；不参与降档联动
+  const XL_RANGE_RATE = { rps: CONFIG.rate.rangeRps, nextAt: 0 };
+  async function xlAcquireRange() {
+    const gap = Math.round(1000 / Math.max(1, XL_RANGE_RATE.rps));
+    const now = Date.now();
+    const at = Math.max(now, XL_RANGE_RATE.nextAt);
+    XL_RANGE_RATE.nextAt = at + Math.round(gap * (0.85 + Math.random() * 0.3));
+    const wait = at - now;
+    if (wait > 0) await sleep(wait);
+  }
+
+  function xlRateSlowdown(reason) {
+    if (XL_RATE.rps > CONFIG.rate.slowRps) {
+      XL_RATE.rps = Math.max(CONFIG.rate.slowRps, Math.round(XL_RATE.rps / 2));
+      logLine(`请求节奏降档：${XL_RATE.rps} 次/秒（${reason}）`, 'warnc');
+    }
+    XL_RATE.coolUntil = Date.now() + CONFIG.rate.coolMs;
+    XL_RATE.okStreak = 0;
+    XL_RATE.slowed = true;
+  }
+
+  function xlRateSuccess() {
+    if (!XL_RATE.slowed) return;
+    if (++XL_RATE.okStreak < CONFIG.rate.recoverAfter) return;
+    XL_RATE.okStreak = 0;
+    XL_RATE.rps = Math.min(CONFIG.rate.rps, XL_RATE.rps + 1);
+    if (XL_RATE.rps >= CONFIG.rate.rps) XL_RATE.slowed = false;
+  }
+
+  // 并发池：worker 自己负责捕获错误，池只调度（抛错会中断整池，所以必须 catch）
+  async function xlPool(indices, worker, concurrency) {
+    let cursor = 0;
+    const lanes = Math.max(1, Math.min(concurrency | 0 || 1, indices.length));
+    const runners = [];
+    for (let k = 0; k < lanes; k++) {
+      runners.push((async () => {
+        while (cursor < indices.length) {
+          const i = indices[cursor++];
+          await worker(i);
+        }
+      })());
+    }
+    await Promise.all(runners);
   }
   function fmtSize(n) {
     n = Number(n) || 0;
@@ -248,6 +354,7 @@
         md5: String(x.md5 || ''),
         gcid: String(x.gcid || ''),
         cid: String(x.cid || ''),
+        gcidSrc: String(x.gcidSrc || ''),   // 诊断用：gcid 来自哪个字段（不入导出 JSON）
         source: String(x.source || ''),
         addedAt: String(x.addedAt || ''),
       }));
@@ -502,17 +609,26 @@
   }
   async function xlEnsureCidCaptcha(force) {
     if (!force && XL.cidCaptchaToken && XL.cidCaptchaExpiresAt > Date.now() + 5000) return XL.cidCaptchaToken;
-    try {
-      return await xlRefreshCaptchaToken(XL_CID_CAPTCHA_ACTION);
-    } catch (err) {
-      const cap = xlCaptchaInfo();
-      if (cap.token && (!cap.expiresAt || cap.expiresAt > Date.now() + 2000)) {
-        logLine('自动续验证码失败，先用页面现有 token：' + err.message, 'warnc');
-        XL.cidCaptchaToken = cap.token;
-        XL.cidCaptchaExpiresAt = cap.expiresAt || Date.now() + 60000;
-        return cap.token;
+    // 单飞：并发 worker 同时缺 token 时只刷新一次，其余等同一个 Promise，避免互相打架
+    if (XL.cidCaptchaRefreshing) return XL.cidCaptchaRefreshing;
+    XL.cidCaptchaRefreshing = (async () => {
+      try {
+        return await xlRefreshCaptchaToken(XL_CID_CAPTCHA_ACTION);
+      } catch (err) {
+        const cap = xlCaptchaInfo();
+        if (cap.token && (!cap.expiresAt || cap.expiresAt > Date.now() + 2000)) {
+          logLine('自动续验证码失败，先用页面现有 token：' + err.message, 'warnc');
+          XL.cidCaptchaToken = cap.token;
+          XL.cidCaptchaExpiresAt = cap.expiresAt || Date.now() + 60000;
+          return cap.token;
+        }
+        throw xlCaptchaError(err.message);
       }
-      throw xlCaptchaError(err.message);
+    })();
+    try {
+      return await XL.cidCaptchaRefreshing;
+    } finally {
+      XL.cidCaptchaRefreshing = null;
     }
   }
   function xlCaptchaExpiry(v) {
@@ -625,8 +741,17 @@
     })(f, '', 0);
     const gcid = named.gcid || named.GCID || named.hash || named.sha1
       || (cand.find(c => c.len === 40) || {}).value || '';
+    // 诊断用：记下 gcid 到底是从哪个字段来的。hash/sha1 只是「像 40 位哈希」，
+    // 不等于一定是 gcid；导入侧命中率异常时，这一项是第一个要看的证据。
+    const gcidSrc = named.gcid || named.GCID ? 'gcid'
+      : named.hash ? 'hash'
+        : named.sha1 || named.sha1_checksum ? 'sha1'
+          : (cand.some(c => c.len === 40) ? 'nested' : '');
     const md5 = named.md5_checksum || named.md5 || (cand.find(c => c.len === 32) || {}).value || '';
-    return { name: String(f.name || ''), size: Number(f.size) || 0, id: String(f.id || ''), gcid, md5, cid: named.cid || '' };
+    return {
+      name: String(f.name || ''), size: Number(f.size) || 0, id: String(f.id || ''),
+      gcid, md5, cid: named.cid || '', gcidSrc,
+    };
   }
   // 详情接口补全 hash：列表项 hash 常为空，详情 /drive/v1/files/{id} 通常带回 hash(gcid)
   async function xlEnrichOne(file) {
@@ -634,23 +759,41 @@
     if (!e.id) return { file, changed: false };
     // 有 gcid 就不再查详情（省一次请求）：光鸭导入走 GCID 分支，只吃 gcid + cid。
     // 迅雷接口不提供文件 MD5，迅雷 → 123 没有公共指纹，无需为该方向补详情请求。
-    if (e.gcid) return { file, changed: false };
+    if (e.gcid) {
+      // 列表自带指纹：只记账，不发请求（发了也是白花一次详情）
+      XL_DIAG.listHash++;
+      xlDiagSrc(e.gcidSrc);
+      if (DIAG && e.gcidSrc && e.gcidSrc !== 'gcid') {
+        console.log(LOG_PREFIX, `[诊断] gcid 来自 ${e.gcidSrc} 字段：${e.name}`);
+      }
+      return { file, changed: false };
+    }
     try {
-      // 间隔只加在真正要发的详情请求前；有 gcid 直接返回时不能白等，
-      // 否则后续还要算 CID 的文件会每个多等一个 detailDelayMs。
-      if (CONFIG.xunlei.detailDelayMs > 0) await sleepJ(CONFIG.xunlei.detailDelayMs);
+      // 领票由全局令牌桶统一控制，不再逐文件 sleep
+      await xlAcquire();
       const r = await gmRequest('GET', xlDetailUrl(e.id), xlAuthHeaders());
       const node = findFirst(r.payload, ['data']) || r.payload;
       // 诊断：打印详情接口原始响应，确认迅雷到底给不给 md5 / md5_checksum 字段
       if (DEBUG) console.log(LOG_PREFIX, '[诊断] 迅雷详情原始响应:', e.name, JSON.stringify(r.payload));
+      xlCacheDetail(e.id, node);   // 顺手缓存直链，算 CID 时不必再查一次详情
       const detail = xlExtract(node);
+      if (e.size && detail.size && e.size !== detail.size) {
+        XL_DIAG.sizeMismatch++;
+        logLine(`[诊断] size 不一致：${e.name} 列表 ${e.size} / 详情 ${detail.size}`, 'warnc');
+      }
       if (detail.gcid || detail.md5 || detail.cid) {
+        if (r.status >= 400) xlRateSlowdown(`详情 HTTP ${r.status}`);
+        else xlRateSuccess();
+        XL_DIAG.fromDetail++;
+        xlDiagSrc(detail.gcidSrc || e.gcidSrc);
         const merged = { ...file };
         if (detail.gcid) merged.hash = detail.gcid;
         if (detail.md5 && !merged.md5_checksum) merged.md5_checksum = detail.md5;
         if (detail.cid) merged.cid = detail.cid;
         return { file: merged, changed: true };
       }
+      XL_DIAG.noGcid++;
+      if (r.status === 429 || r.status >= 500) xlRateSlowdown(`详情 HTTP ${r.status}`);
     } catch (err) { warn('详情补全失败', e.name, err.message); }
     return { file, changed: false };
   }
@@ -661,13 +804,15 @@
     files.forEach((f, i) => { const e = xlExtract(f); if (!(e.gcid && e.cid)) todo.push(i); });
     const skipped = files.length - todo.length;
     if (!todo.length) return { files: out, changed: 0, skipped };
-    let changed = 0;
-    for (let k = 0; k < todo.length; k++) {
-      const res = await xlEnrichOne(files[todo[k]]);
-      out[todo[k]] = res.file;
+    let changed = 0, done = 0;
+    // 并发补详情：并发数由 rate.concurrency 控制，速率仍由令牌桶兜住
+    await xlPool(todo, async (i) => {
+      const res = await xlEnrichOne(files[i]);
+      out[i] = res.file;
       if (res.changed) changed++;
-      if (onProgress) onProgress(k + 1, todo.length, changed);
-    }
+      done++;
+      if (onProgress) onProgress(done, todo.length, changed);
+    }, CONFIG.rate.concurrency);
     return { files: out, changed, skipped };
   }
   // ============================================================
@@ -803,14 +948,50 @@
     e.captcha = true;
     return e;
   }
+  // ------------------------------------------------------------
+  // 详情响应缓存：补详情时顺手存下原始直链，算 CID 时 5 分钟内直接复用
+  // 数据量很小（每条只留 node + 直链），超过 500 条按插入顺序淘汰最旧的
+  // ------------------------------------------------------------
+  const XL_DETAIL_CACHE = new Map();
+  const XL_DETAIL_TTL = 5 * 60 * 1000;
+  function xlCacheDetail(id, node) {
+    if (!id || !node) return;
+    try {
+      const pick = xlPickDownloadLink(node);
+      XL_DETAIL_CACHE.set(String(id), {
+        link: pick.url && pick.origin ? pick.url : '',
+        size: Number(node.size || node.file_size || 0) || 0,
+        at: Date.now(),
+      });
+      if (XL_DETAIL_CACHE.size > 500) {
+        const oldest = XL_DETAIL_CACHE.keys().next().value;
+        XL_DETAIL_CACHE.delete(oldest);
+      }
+    } catch { /* 缓存失败不影响主流程 */ }
+  }
+  function xlDetailCached(id) {
+    const hit = XL_DETAIL_CACHE.get(String(id));
+    if (!hit || !hit.link || Date.now() - hit.at > XL_DETAIL_TTL) return null;
+    return hit;
+  }
   async function xlComputeCid(file) {
     const e = xlExtract(file);
     if (!e.id) throw new Error('无文件 ID');
     xlCheckAbort();
+    // 快路径：补详情阶段已把原始直链缓存下来，5 分钟内直接复用，省一次详情请求
+    let size = Number(e.size) || 0;
+    let linkUrl = '';
+    const cached = xlDetailCached(e.id);
+    if (cached && (cached.size > 0 || size > 0)) {
+      linkUrl = cached.link;
+      if (cached.size > 0) size = cached.size;
+    }
+
+    if (!linkUrl) {
     await xlEnsureCidCaptcha(false);
     const usedToken = XL.cidCaptchaToken || xlCaptchaToken();
-    if (CONFIG.cid.detailDelayMs > 0) await sleepJ(CONFIG.cid.detailDelayMs);
     xlCheckAbort();
+    await xlAcquire();
     let r = await gmRequest('GET', xlDetailUrl(e.id), xlAuthHeaders(XL.cidCaptchaToken));
     let node = findFirst(r.payload, ['data']) || r.payload;
     let diag = xlDetailDiag(r, node);
@@ -821,6 +1002,7 @@
         logLine('验证码已自动续期，重试当前文件…', 'warnc');
         await sleepJ(300);
         xlCheckAbort();
+        await xlAcquire();
         r = await gmRequest('GET', xlDetailUrl(e.id), xlAuthHeaders(XL.cidCaptchaToken));
         node = findFirst(r.payload, ['data']) || r.payload;
         diag = xlDetailDiag(r, node);
@@ -831,32 +1013,55 @@
     }
     if (DEBUG) console.log(LOG_PREFIX, '[诊断] CID 详情响应:', e.name, JSON.stringify({ ...diag, token: usedToken ? 'yes' : 'no' }));
     if (xlIsCaptchaError(r)) {
+      xlRateSlowdown('详情要求验证码');
       throw xlCaptchaError(`详情 HTTP ${r.status} / code=${diag.code || 9}${diag.msg ? ` / ${diag.msg}` : ''}，验证码无效`);
     }
-    if (!r.ok) throw new Error(`详情 HTTP ${r.status}${diag.code !== '' ? ` / code=${diag.code}` : ''}${diag.msg ? ` / ${diag.msg}` : ''}，无法算 CID`);
-    if (diag.code !== '' && Number(diag.code) !== 0) throw new Error(`详情接口 code=${diag.code}${diag.msg ? ` / ${diag.msg}` : ''}，无法算 CID`);
-    const size = Number(e.size || node.size || node.file_size || 0);
+    if (!r.ok) {
+      if (r.status === 429 || r.status >= 500) xlRateSlowdown(`详情 HTTP ${r.status}`);
+      throw new Error(`详情 HTTP ${r.status}${diag.code !== '' ? ` / code=${diag.code}` : ''}${diag.msg ? ` / ${diag.msg}` : ''}，无法算 CID`);
+    }
+    if (diag.code !== '' && Number(diag.code) !== 0) {
+      xlRateSlowdown(`详情 code=${diag.code}`);
+      throw new Error(`详情接口 code=${diag.code}${diag.msg ? ` / ${diag.msg}` : ''}，无法算 CID`);
+    }
+    // 诊断：详情里的 hash 才是"服务端认的"那份；和手上的 gcid 对不上就说明之前那个不可靠
+    const nodeHash = String(xlExtract(node).gcid || '');
+    if (nodeHash && e.gcid) {
+      if (nodeHash.toUpperCase() !== String(e.gcid).toUpperCase()) {
+        XL_DIAG.hashMismatch++;
+        logLine(`[诊断] gcid 与详情不符：${e.name}｜本地 ${String(e.gcid).slice(0, 10)}…｜详情 ${nodeHash.slice(0, 10)}…`, 'warnc');
+      } else {
+        XL_DIAG.verified++;
+      }
+    } else if (nodeHash && !e.gcid) {
+      XL_DIAG.verified++;
+    }
+    size = Number(e.size || node.size || node.file_size || 0);
     const link = xlPickDownloadLink(node);
     if (!link.url) throw new Error(`详情未返回下载直链（HTTP ${diag.http}${diag.code !== '' ? ` / code=${diag.code}` : ''}${diag.msg ? ` / ${diag.msg}` : ''}；web=${diag.web} links=[${diag.links.join(',')}] medias=${JSON.stringify(diag.medias)}），无法算 CID`);
     if (!link.origin) throw new Error('仅拿到转码版直链，字节与原文件不符，算出的 CID 会错——跳过（该文件缺 cid，满血通道不可用）');
+    linkUrl = link.url;
+    xlCacheDetail(e.id, node);
+    xlRateSuccess();
+    }
+
     if (size <= 0) return EMPTY_SHA1;
     const BS = CONFIG.cid.blockSize;      // 20480
     const SMALL = CONFIG.cid.smallLimit;  // 61440
     let data;
     if (size < SMALL) {
       xlCheckAbort();
-      data = await gmRangeRetry(link.url, 0, Math.max(0, size - 1));
+      await xlAcquireRange();
+      data = await gmRangeRetry(linkUrl, 0, Math.max(0, size - 1));
     } else {
       const mid = Math.floor(size / 3);
-      const parts = [];
       xlCheckAbort();
-      parts.push(await gmRangeRetry(link.url, 0, BS - 1));
-      if (CONFIG.cid.segDelayMs > 0) await sleepJ(CONFIG.cid.segDelayMs);
-      xlCheckAbort();
-      parts.push(await gmRangeRetry(link.url, mid, mid + BS - 1));
-      if (CONFIG.cid.segDelayMs > 0) await sleepJ(CONFIG.cid.segDelayMs);
-      xlCheckAbort();
-      parts.push(await gmRangeRetry(link.url, size - BS, size - 1));
+      // 三段 Range 并行：同一文件的头/中/尾互不重叠，并发读比串行快 2/3
+      const segs = [[0, BS - 1], [mid, mid + BS - 1], [size - BS, size - 1]];
+      const parts = await Promise.all(segs.map(async (sg) => {
+        await xlAcquireRange();
+        return gmRangeRetry(linkUrl, sg[0], sg[1]);
+      }));
       data = concatBytes(parts);
     }
     xlCheckAbort();
@@ -877,15 +1082,18 @@
     XL.cidPauseReason = '';
     XL.abort = false;
     xlSetCidButton();
+    const todo = [];
+    files.forEach((f, i) => { const e = xlExtract(f); if (e.gcid && !e.cid) todo.push(i); });
     try {
-      for (let i = 0; i < files.length; i++) {
-        if (XL.abort) { stopped = true; pauseReason = 'user'; break; }
+      // 并发算 CID：任一文件撞到验证码就整体叫停（其余 worker 靠 XL.abort 尽快退出）
+      await xlPool(todo, async (i) => {
+        if (stopped || XL.abort) return;
         const f = files[i];
         const e = xlExtract(f);
-        if (!e.gcid || e.cid) continue;
         done++;
         try {
           const cid = await xlComputeCid(f);
+          if (stopped) return;   // 已被叫停：结果不落盘，下次重算
           const merged = { ...f, cid };
           out[i] = merged;
           files[i] = merged; // 直补时 files 就是 XL.files，进度保存能立刻带上刚算好的 cid
@@ -893,23 +1101,20 @@
           if (onProgress) onProgress(done, total, `CID ${ok} 成功 / ${fail} 失败`);
         } catch (err) {
           if (err && err.captcha) {
-            stopped = true;
-            pauseReason = 'captcha';
-            warn('CID 计算暂停', e.name, err.message);
-            break;
+            if (!stopped) { stopped = true; pauseReason = 'captcha'; warn('CID 计算暂停', e.name, err.message); }
+            XL.abort = true;     // 让其他 worker 立刻收手
+            return;
           }
           if (err && err.aborted) {
-            stopped = true;
-            pauseReason = 'user';
-            break;
+            if (!stopped) { stopped = true; pauseReason = 'user'; }
+            return;
           }
           fail++;
           warn('CID 计算失败', e.name, err.message);
           out[i] = f;
           if (onProgress) onProgress(done, total, `CID ${ok} 成功 / ${fail} 失败（${err.message}）`);
         }
-        if (CONFIG.cid.delayMs > 0) await sleepJ(CONFIG.cid.delayMs);
-      }
+      }, CONFIG.rate.concurrency);
     } finally {
       XL.cidRunning = prevRunning;
       if (stopped) {
@@ -925,7 +1130,8 @@
       XL.abort = false;
       xlSetCidButton();
     }
-    return { files: out, ok, fail, stopped, pauseReason, remaining: Math.max(0, total - done) };
+    if (DIAG && total) logLine('[诊断] ' + xlDiagLine(), '');
+    return { files: out, ok, fail, stopped, pauseReason, remaining: Math.max(0, total - ok - fail) };
   }
   function xlIngest(text, url) {
     const files = xlPickFiles(parse(text));
@@ -1945,15 +2151,23 @@
     };
 
     if (gcid) {
+      // 诊断用：满血通道到底返回了什么。以前通道报错会被悄悄吞掉，
+      // 最终却报"库里没有"，看起来像脚本判错；现在把真实状态带进失败原因。
+      let fullState = cid ? 'miss' : 'skip';   // hit / miss / err / skip
+      let fullErr = '';
       // ① 满血通道：gcid + cid 齐全
       if (cid) {
         try {
           const rFull = await gyCheckFlashFull(t.taskId, gcid, cid);
           if (rFull.hit) return { ok: true, via: 'gcid+cid', name: item.name, taskId: rFull.newTaskId || t.taskId };
+          fullState = 'miss';
         } catch (err) {
+          fullState = 'err';
+          fullErr = err.message;
           warn('满血通道失败，回退仅 gcid', item.name, err.message);
         }
       }
+      const diagTail = `｜满血=${fullState}${fullErr ? '（' + fullErr + '）' : ''}｜gcid=${gcid.slice(0, 10)}…｜cid=${cid ? cid.length + '位' : '无'}`;
       // ② 兼容通道：仅 gcid（兜底，当前对迅雷文件不可用）
       try {
         const hit = await gyCheckFlashGcidOnly(t.taskId, gcid);
@@ -1962,19 +2176,18 @@
         await gyDeleteTask(t.taskId);
         const md5Hit = await tryMd5Fallback();
         if (md5Hit) return md5Hit;
-        return { ok: false, name: item.name, reason: `GCID 秒传检测失败：${err.message}` };
+        return { ok: false, name: item.name, reason: `GCID 秒传检测失败：${err.message}${diagTail}` };
       }
       await gyDeleteTask(t.taskId);
       const md5Hit = await tryMd5Fallback();
       if (md5Hit) return md5Hit;
-      return {
-        ok: false, name: item.name,
-        reason: cid
-          ? 'GCID+CID 与仅 GCID 均未命中：光鸭库里没有该文件（API 已确认，非脚本问题）'
-          : (md5
-            ? '仅 GCID 未命中，MD5 兜底也未命中：请回迅雷页重新「读取勾选文件/目录」补算 CID 后重试'
-            : '仅 GCID 未命中且缺 cid：请回迅雷页重新「读取勾选文件/目录」让脚本补算 CID 后重试（满血通道命中率高得多）'),
-      };
+      // 结论要分开：是"库里确实没有"，还是"通道报错没判成"，还是"压根没走满血"
+      const verdict = fullState === 'miss'
+        ? 'GCID+CID 与仅 GCID 均未命中：光鸭库里没有该文件（满血通道明确返回未命中）'
+        : fullState === 'err'
+          ? '满血通道报错，未完成判定（不是"库里没有"，先看错误原因）'
+          : '缺 cid，只走了仅 GCID 兼容通道（对迅雷文件本来就不通）';
+      return { ok: false, name: item.name, reason: verdict + diagTail };
     }
 
     return { ok: false, name: item.name, reason: 'MD5 秒传未命中：光鸭库里没有该 md5（需真实上传，本脚本不做）' };
@@ -2277,9 +2490,19 @@
         <button class="act" id="pfh-enqueue">存入队列</button>
         <button class="gh" id="pfh-copy">复制JSON</button>
         <button class="gh" id="pfh-download">导出JSON</button>
+        <button class="gh" id="pfh-importbtn">导入JSON</button>
         <button class="gh" id="pfh-clearq">清空队列</button>
       </div>
       <div class="hint">复制 / 导出只导出上面列表里勾选的条目，不会再去迅雷读一遍（要换文件就先点「读取勾选文件/目录」）。</div>
+      <div id="pfh-importbox" style="display:none;margin:4px 0">
+        <textarea id="pfh-xl-json" rows="5" placeholder='[{"name":"x.mkv","size":123,"gcid":"40位","cid":"40位","path":"剧名/S01/x.mkv"}]'></textarea>
+        <div class="row">
+          <button class="gh" id="pfh-xl-doimport">解析并存入队列</button>
+          <button class="gh" id="pfh-xl-file">选择 JSON 文件</button>
+        </div>
+        <input id="pfh-xl-fileinput" type="file" accept=".json,.txt" style="display:none">
+        <div class="hint">导入会替换当前队列（和「存入队列」一致）。带 gcid+cid 的走满血通道；只有 gcid 的会被提示缺 cid。</div>
+      </div>
       <div class="row">
         <button class="gh" id="pfh-opengy">打开光鸭页 →</button>
         <span class="hint" style="margin:0">只有点这个按钮才会跳转，不会自动跳</span>
@@ -2447,6 +2670,52 @@
       } else {
         logLine('导出失败，可改用「复制JSON」', 'bad');
       }
+    };
+    // 导入 JSON：把外部指纹（123 指纹库 / 以前的导出文件）直接灌进队列
+    const xlImportBox = UI.body.querySelector('#pfh-importbox');
+    UI.body.querySelector('#pfh-importbtn').onclick = () => {
+      xlImportBox.style.display = xlImportBox.style.display === 'none' ? '' : 'none';
+    };
+    const xlDoImport = (text) => {
+      if (!text) { logLine('导入失败：内容是空的', 'bad'); return; }
+      let items;
+      try { items = normalizeJson(text); } catch (err) { logLine('导入失败：' + err.message, 'bad'); return; }
+      if (!items.length) { logLine('导入失败：JSON 里没有可识别的条目', 'bad'); return; }
+      const usable = items.filter(x => x.gcid || x.md5);
+      const noFp = items.length - usable.length;
+      if (!usable.length) { logLine(`导入失败：${items.length} 条里没有带 gcid/md5 的可用条目`, 'bad'); return; }
+      // 与「存入队列」同一语义：整批替换，避免和上一批混着跑
+      const seen = new Set(); const seenG = new Set(); const add = [];
+      for (const f of usable) {
+        const key = queueKey(f);
+        if (seen.has(key)) continue;
+        if (f.gcid && seenG.has(f.gcid)) continue;
+        seen.add(key);
+        if (f.gcid) seenG.add(f.gcid);
+        add.push(toQueueItem(f, '导入'));
+      }
+      saveQueue(add);
+      const dup = usable.length - add.length;
+      logLine(`已导入队列：${add.length} 条（替换原队列）`
+        + `${noFp ? `，无指纹跳过 ${noFp} 条` : ''}${dup ? `，重复跳过 ${dup} 条` : ''}`, 'ok');
+      const lackCid = add.filter(x => x.gcid && !x.cid).length;
+      if (lackCid) logLine(`其中 ${lackCid} 条只有 gcid 没 cid：仅 GCID 兼容通道对迅雷文件不通，先在迅雷页补算 CID 再导入。`, 'warnc');
+      refreshQueue();
+    };
+    UI.body.querySelector('#pfh-xl-doimport').onclick = () => {
+      xlDoImport(UI.body.querySelector('#pfh-xl-json').value.trim());
+    };
+    const xlFileInput = UI.body.querySelector('#pfh-xl-fileinput');
+    UI.body.querySelector('#pfh-xl-file').onclick = () => xlFileInput.click();
+    xlFileInput.onchange = async () => {
+      const f = xlFileInput.files && xlFileInput.files[0];
+      if (!f) return;
+      try {
+        const text = await f.text();
+        UI.body.querySelector('#pfh-xl-json').value = text;
+        xlDoImport(text);
+      } catch (err) { logLine('读文件失败：' + err.message, 'bad'); }
+      finally { xlFileInput.value = ''; }
     };
     UI.body.querySelector('#pfh-clearq').onclick = () => {
       const q = loadQueue();
@@ -3121,7 +3390,15 @@
       async function worker() {
         while (cur < items.length && !GY.stopped) {
           const it = items[cur++];
-          logLine(`[${cur}/${items.length}] ${it.name} | gcid=${it.gcid ? '有' : '无'} cid=${it.cid ? '有' : '无'}`);
+          const gs = String(it.gcid || '');
+          if (DIAG) {
+            const route = gs && it.cid ? '满血 gcid+cid'
+              : gs ? '仅gcid（兼容通道，迅雷文件通常不通）'
+                : it.md5 ? 'md5' : '无指纹';
+            logLine(`[${cur}/${items.length}] ${it.name} | gcid=${gs ? gs.length + '位' + (it.gcidSrc ? '@' + it.gcidSrc : '') : '无'} cid=${it.cid ? '有' : '无'} → ${route}`);
+          } else {
+            logLine(`[${cur}/${items.length}] ${it.name} | gcid=${it.gcid ? '有' : '无'} cid=${it.cid ? '有' : '无'}`);
+          }
           let r = null;
           let lastErr = null;
           for (let attempt = 0; attempt <= 1; attempt++) {
@@ -3134,7 +3411,7 @@
           if (r && r.ok) {
             sum.ok++; streakFail = 0;
             logLine(`  ✓ 成功（${r.via || '秒传'}）${r.fileId || ''}`, 'ok');
-            sum.details.push({ ok: true, name: it.name, reason: '' });
+            sum.details.push({ ok: true, name: it.name, via: r.via || '', reason: '' });
           } else {
             sum.fail++; streakFail++;
             const reason = r ? (r.reason || '未知原因') : ('异常：' + (lastErr ? lastErr.message : '未知'));
@@ -3152,6 +3429,29 @@
       await Promise.all(Array.from({ length: Math.min(CONFIG.guangya.concurrency, items.length) }, () => worker()));
       GY.running = false; UI.start.disabled = false;
       logLine(`完成：成功 ${sum.ok} / 失败 ${sum.fail}`, sum.fail ? 'warnc' : 'ok');
+      if (DIAG) {
+        // 通道分布：能一眼看出这批是靠 gcid+cid 命中的，还是根本没走满血
+        const via = {};
+        sum.details.forEach(d => { if (d.ok) via[d.via || '未知'] = (via[d.via || '未知'] || 0) + 1; });
+        const viaTxt = Object.entries(via).map(([k, v]) => `${k} ${v}`).join(' / ') || '无';
+        // 失败分类：区分"库里确实没有""通道报错""缺 cid 没走满血""无指纹"
+        const buckets = {
+          '库里没有该文件': 0, '通道报错/未判定': 0, '缺 cid 只走兼容通道': 0, '无指纹': 0, '验证码/登录': 0, '其他': 0,
+        };
+        sum.details.filter(d => !d.ok).forEach(d => {
+          const t = String(d.reason || '');
+          if (/无指纹/.test(t)) buckets['无指纹']++;
+          else if (/验证码|token|登录|401/.test(t)) buckets['验证码/登录']++;
+          else if (/满血通道报错/.test(t)) buckets['通道报错/未判定']++;
+          else if (/缺 cid/.test(t)) buckets['缺 cid 只走兼容通道']++;
+          else if (/明确返回未命中/.test(t)) buckets['库里没有该文件']++;
+          else buckets['其他']++;
+        });
+        const failTxt = Object.entries(buckets).filter(([, v]) => v).map(([k, v]) => `${k} ${v}`).join(' / ') || '无';
+        logLine(`[诊断] 通道分布：${viaTxt}`, '');
+        logLine(`[诊断] 失败分类：${failTxt}`, sum.fail ? 'warnc' : '');
+        logLine('[诊断] ' + xlDiagLine(), '');
+      }
       // 导入后核对：列一次目标目录，确认文件真的落在选的目录里
       if (sum.ok > 0 && GY.lastImportTarget && GY.lastImportTarget.pid) {
         try {
