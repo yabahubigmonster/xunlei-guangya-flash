@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         迅雷光鸭秒传脚本
 // @namespace    xunlei-guangya-flash
-// @version      2.4.34
+// @version      2.4.35
 // @description  三盘内容指纹秒传助手：在迅雷、光鸭、123 云盘之间互传文件，不下载、不上传完整文件。
 // @author       yabahubigmonster
 // @match        https://pan.xunlei.com/*
@@ -37,9 +37,9 @@
   'use strict';
 
   const LOG_PREFIX = '[迅雷光鸭秒传]';
-  const SCRIPT_VERSION = '2.4.34';   // 与 @version 同步，显示在面板标题，便于确认油猴实际加载的版本
+  const SCRIPT_VERSION = '2.4.35';   // 与 @version 同步，显示在面板标题，便于确认油猴实际加载的版本
   const DEBUG = false;   // true 时把诊断详情打到控制台（含文件名/哈希）；公开使用时保持 false
-  const DIAG = false;    // 指纹诊断：把"gcid 从哪来、像不像真 gcid、走了哪条通道"写进面板日志（测试版打开）
+  const DIAG = false;    // 指纹诊断：把"gcid 从哪来、像不像真 gcid、走了哪条通道"写进面板日志（默认关闭，排查指纹来源时临时打开）
   const QUEUE_KEY = '__CROSS_PAN_FLASH_QUEUE_V1__';
   const GY_HDR_KEY = '__CROSS_PAN_GY_HEADERS__';             // 光鸭请求头覆盖（兜底，持久化）
   const GUANGYA_HOME = 'https://www.guangyapan.com/';
@@ -433,6 +433,76 @@
     const p = (n) => String(n).padStart(2, '0');
     const ts = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
     return `${prefix}_${ts}_${count}条.json`;
+  }
+  // 便携 JSON：外层与 TgtoDrive / 123FastLink 同构，条目同时保留本家指纹。
+  // 对方只读 files[].path / size / etag，多出来的 gcid、cid 会被忽略；
+  // commonPath 必须留空——TgtoDrive 会把它拼到 path 前面，填了就变成 分类/分类/文件。
+  function portableJson(files, extra) {
+    const rows = (files || []).filter(x => x && (x.path || x.name));
+    const totalSize = rows.reduce((a, b) => a + (Number(b.size) || 0), 0);
+    const sizeText = totalSize >= 1073741824
+      ? (totalSize / 1073741824).toFixed(2) + ' GB'
+      : (totalSize / 1048576).toFixed(2) + ' MB';
+    const out = {
+      scriptVersion: '3.0.3',           // 与对方同构的自报版本，仅作元信息
+      exportVersion: '1.0',
+      usesBase62EtagsInExport: false,   // 本脚本的 etag 是标准 hex MD5，不是 Base62
+      commonPath: '',                   // 关键：留空，路径全写在 files[].path
+      totalFilesCount: rows.length,
+      totalSize,
+      formattedTotalSize: sizeText,
+      files: rows.map((x) => {
+        const md5 = String(x.md5 || x.etag || '');
+        const path = String(x.path || x.name || '');
+        const row = { path, size: Number(x.size) || 0, etag: md5 };
+        if (x.name) row.name = String(x.name);     // 本家导入按 path 末段取名，这里留原值兜底
+        if (md5) row.md5 = md5;                    // 本家字段，对方忽略
+        if (x.gcid) row.gcid = String(x.gcid);     // 迅雷指纹，对方忽略
+        if (x.cid) row.cid = String(x.cid);        // 光鸭指纹，对方忽略
+        return row;
+      }),
+      exporter: 'xunlei-guangya-flash',
+      generatedAt: new Date().toISOString(),
+    };
+    if (extra && typeof extra === 'object') Object.assign(out, extra);
+    return out;
+  }
+
+  // 123 秒传链接文本：123FSLinkV1/V2$、123FLCPV1/V2$（带公共路径，用 % 分隔）
+  // 只认 32 位 hex 指纹；V2 是 Base62，本脚本不解码，交给调用方提示
+  function parseFsLinkText(text) {
+    let s = String(text || '').trim();
+    const heads = [
+      ['123FLCPV2$', true], ['123FLCPV1$', true],
+      ['123FSLinkV2$', false], ['123FSLinkV1$', false],
+    ];
+    const head = heads.find(h => s.startsWith(h[0]));
+    if (!head) return null;
+    const hasCommon = head[1];
+    s = s.slice(head[0].length);
+    let common = '';
+    if (hasCommon) {
+      const i = s.indexOf('%');
+      if (i > -1) { common = s.slice(0, i).replace(/^\/+|\/+$/g, ''); s = s.slice(i + 1); }
+    }
+    const rows = [];
+    for (const seg of s.split('$')) {
+      if (!seg) continue;
+      const parts = seg.split('#');
+      if (parts.length < 3) continue;
+      const etag = parts[0];
+      if (!/^[0-9a-fA-F]{32}$/.test(etag)) continue;   // Base62 等非 hex 一律跳过
+      const rel = parts.slice(2).join('#').replace(/^\/+/, '');
+      if (!rel) continue;
+      const path = common && !rel.startsWith(common + '/') ? common + '/' + rel : rel;
+      rows.push({
+        name: path.split('/').pop(),
+        path,
+        size: Number(parts[1]) || 0,
+        md5: etag.toLowerCase(),
+      });
+    }
+    return rows;
   }
   function toQueueItem(f, source = SITE) {
     // 注意：files.map(toQueueItem) 会把 index 当第二参传进来，这里只接受字符串来源
@@ -2193,22 +2263,43 @@
     return { ok: false, name: item.name, reason: 'MD5 秒传未命中：光鸭库里没有该 md5（需真实上传，本脚本不做）' };
   }
   function normalizeJson(raw) {
-    let d = typeof raw === 'string' ? parse(raw) : raw;
+    let d = raw;
+    if (typeof raw === 'string') {
+      const t = raw.trim();
+      const linkRows = parseFsLinkText(t);
+      if (linkRows) {
+        if (!linkRows.length) {
+          throw new Error('识别到秒传链接，但没有 32 位 hex 指纹：V2/Base62 链接本脚本不解码，请改用 JSON');
+        }
+        return linkRows;
+      }
+      d = parse(t);
+    }
     if (!d) throw new Error('JSON 解析失败');
+    // 通用格式（TgtoDrive / 123FastLink）的公共前缀：对方导出时 path 是相对短路径，
+    // 前缀单独放在 commonPath。反向导入时补回，且不重复拼接。
+    const cp = (!Array.isArray(d) && d && d.commonPath)
+      ? String(d.commonPath).replace(/^\/+|\/+$/g, '') : '';
+    // 官方导出的 etag 可能是 Base62，靠这个开关判断
+    const useB62 = Boolean(!Array.isArray(d) && d && d.usesBase62EtagsInExport === true);
     if (!Array.isArray(d)) d = d.files || d.items || d.list || d.data || [d];
     if (!Array.isArray(d)) throw new Error('未找到文件数组');
-    return d.filter(x => x && typeof x === 'object').map(x => ({
-      // 123 导出的条目只有 path（相对路径），文件名取末段
-      name: String(x.name || x.fileName || x.file_name
-        || (x.path ? String(x.path).split('/').pop() : '')).trim(),
-      path: String(x.path || x.filePath || ''),
-      size: Number(x.size || x.fileSize || x.file_size || 0),
-      // etag 是 32 位 MD5（通用写法），不是 40 位 GCID，不能混用
-      md5: String(x.md5 || x.md5_checksum || x.fileMd5 || x.file_md5 || x.etag || ''),
-      gcid: String(x.gcid || x.GCID || x.hash || ''),
-      cid: String(x.cid || x.CID || ''),
-      parentId: x.parentId != null ? String(x.parentId) : undefined,
-    })).filter(x => x.name);
+    return d.filter(x => x && typeof x === 'object').map(x => {
+      const rel = String(x.path || x.filePath || '').replace(/^\/+/, '');
+      const full = (cp && rel && !rel.startsWith(cp + '/')) ? cp + '/' + rel : rel;
+      return {
+        // 123 导出的条目只有 path（相对路径），文件名取末段
+        name: String(x.name || x.fileName || x.file_name
+          || (full ? full.split('/').pop() : '')).trim(),
+        path: full,
+        size: Number(x.size || x.fileSize || x.file_size || 0),
+        // etag 可能是 32 位 hex，也可能是 Base62（官方导出），统一还原成 hex
+        md5: etagToHex(String(x.md5 || x.md5_checksum || x.fileMd5 || x.file_md5 || x.etag || ''), useB62),
+        gcid: String(x.gcid || x.GCID || x.hash || ''),
+        cid: String(x.cid || x.CID || ''),
+        parentId: x.parentId != null ? String(x.parentId) : undefined,
+      };
+    }).filter(x => x.name);
   }
 
   // ============================================================
@@ -2654,7 +2745,7 @@
       const files = xlPanelCheckedRaw().map(xlExtract);
       if (!files.length) { logLine('列表里没有勾选的条目：先点「读取勾选文件/目录」，或在下方列表里勾选', 'bad'); return; }
       const withFp = files.filter(f => f.gcid).length;
-      GM_setClipboard(JSON.stringify(files.map(f => toQueueItem(f)), null, 2));
+      GM_setClipboard(JSON.stringify(portableJson(files.map(f => toQueueItem(f))), null, 2));
       logLine(`已复制 ${files.length} 条（其中 ${withFp} 条带 gcid）`, withFp === files.length ? 'ok' : 'warnc');
       if (withFp < files.length) logLine('注意：有条目 gcid 为空，复制的是无指纹数据。请重新点「读取勾选文件/目录」后再复制。', 'warnc');
     };
@@ -2662,11 +2753,13 @@
       const files = xlPanelCheckedRaw().map(xlExtract);
       if (!files.length) { logLine('列表里没有勾选的条目：先点「读取勾选文件/目录」，或在下方列表里勾选', 'bad'); return; }
       const withFp = files.filter(f => f.gcid).length;
-      const json = JSON.stringify(files.map(f => toQueueItem(f)), null, 2);
+      const withMd5 = files.filter(f => f.md5).length;
+      const json = JSON.stringify(portableJson(files.map(f => toQueueItem(f))), null, 2);
       const name = buildJsonFilename('秒传', files.length);
       if (downloadJsonFile(name, json)) {
         logLine(`已导出 ${name}（${files.length} 条，其中 ${withFp} 条带 gcid）`, withFp === files.length ? 'ok' : 'warnc');
         if (withFp < files.length) logLine('注意：有条目 gcid 为空，这份 JSON 无法秒传。请重新点「读取勾选文件/目录」后再导出。', 'warnc');
+        if (withMd5 < files.length) logLine(`其中 ${withMd5} 条带 MD5：通用格式（TgtoDrive / 123FastLink）只认 MD5，缺 MD5 的条目会被对方跳过；本脚本自己导入不受影响（走 gcid）。`, 'warnc');
       } else {
         logLine('导出失败，可改用「复制JSON」', 'bad');
       }
@@ -2955,12 +3048,7 @@
         gcid: x.gcid || '', md5: x.md5 || '',
       }));
       if (!files.length) return '';
-      return JSON.stringify({
-        generatedAt: new Date().toISOString(),
-        count: files.length,
-        totalSize: files.reduce((a, b) => a + b.size, 0),
-        files,
-      }, null, 2);
+      return JSON.stringify(portableJson(files), null, 2);
     };
 
     UI.body.querySelector('#pfh-gy-read').onclick = async (e) => {
@@ -3679,26 +3767,54 @@
     return /^[a-f0-9]{32}$/i.test(t) ? t.toLowerCase() : '';
   }
 
+  // 123 的 etag 有两种写法：32 位 hex，或 Base62（约 22 字符，官方导出带
+  // usesBase62EtagsInExport:true）。后者按 0-9a-zA-Z 字母表还原成 32 位 hex，
+  // 与 TgtoDrive 的 optimized_etag_to_hex 一致：大端，不反转字节。
+  function etagToHex(v, useBase62) {
+    const t = String(v || '').trim();
+    if (!t) return '';
+    if (/^[a-f0-9]{32}$/i.test(t)) return t.toLowerCase();
+    // 40 位 hex 是 SHA1 / 迅雷 GCID，不是 123 的 etag，不能被当 Base62 解
+    if (/^[a-f0-9]{40}$/i.test(t)) return '';
+    // 没声明是 Base62 时，只有长度像 Base62 的才当成 Base62 试（22 字符左右），
+    // 40 位 SHA1、40 位 GCID 之类不会被误当 Base62
+    if (!useBase62 && !/^[0-9A-Za-z]{20,24}$/.test(t)) return '';
+    if (!/^[0-9A-Za-z]+$/.test(t)) return '';
+    const alpha = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    let num = 0n;
+    for (const ch of t) {
+      const d = alpha.indexOf(ch);
+      if (d < 0) return '';
+      num = num * 62n + BigInt(d);
+    }
+    let hex = num.toString(16);
+    if (hex.length > 32) hex = hex.slice(-32);
+    return hex.padStart(32, '0');
+  }
+
   // 123 面板的条目：{ name, size, etag, path }，path 是相对当前目录的路径
   // 导入只吃两种：本脚本导出的 { files: [...] }，或裸数组 [{ name, size, md5 }]
   function h3Normalize(raw) {
     const arr = Array.isArray(raw) ? raw
       : (raw && Array.isArray(raw.files) ? raw.files : []);
+    // 通用格式的公共前缀（TgtoDrive / 123FastLink 导出）：path 是相对短路径，导入时补回
+    const cp = (!Array.isArray(raw) && raw && raw.commonPath)
+      ? String(raw.commonPath).replace(/^\/+|\/+$/g, '') : '';
+    // 官方导出的 etag 可能是 Base62，靠这个开关判断
+    const useB62 = Boolean(!Array.isArray(raw) && raw && raw.usesBase62EtagsInExport === true);
     const out = [];
     for (const x of arr) {
       if (!x || typeof x !== 'object') continue;
       // 去掉前导斜杠，并剔除 "." / ".." 段：这两个会被当成目录名去建目录
-      const path = String(x.path || x.name || '')
-        .replace(/^\/+/, '')
-        .split('/')
-        .filter(p => p && p !== '.' && p !== '..')
-        .join('/');
+      let path = String(x.path || x.name || '').replace(/^\/+/, '');
+      if (cp && path && !path.startsWith(cp + '/')) path = cp + '/' + path;
+      path = path.split('/').filter(p => p && p !== '.' && p !== '..').join('/');
       const size = Number(x.size || 0);
       if (!path || !size) continue;
       out.push({
         name: path.split('/').pop(),
         size,
-        etag: h3Hash(x.etag || x.md5),
+        etag: etagToHex(x.etag || x.md5, useB62),
         path,
       });
     }
@@ -4014,6 +4130,9 @@
       </div>
       <div id="pfh-h3-dirs" style="display:none;border:1px solid #313244;border-radius:8px;padding:6px;max-height:190px;overflow:auto;margin:6px 0"></div>
       <div class="row">
+        <button class="act" id="pfh-h3-direct">开始秒传</button>
+      </div>
+      <div class="row">
         <button class="act" id="pfh-h3-probe">先试探</button>
         <button class="act" id="pfh-h3-run">只对命中项秒传</button>
       </div>
@@ -4154,6 +4273,64 @@
       } finally { H3.busy = ''; H3.loading = false; h3Render(); e.target.disabled = false; }
     };
 
+    // 开始秒传：跳过试探，直接对勾选条目打 upload_request。
+    // 命中就落盘；未命中服务端只回上传参数，我们不传字节，不会留下空文件。
+    UI.body.querySelector('#pfh-h3-direct').onclick = async (e) => {
+      if (H3.busy) { logLine(`正在「${H3.busy}」中，稍等`, 'warnc'); return; }
+      if (H3.probe && H3.probe.executed && H3.probe.direct
+          && !confirm('这批已经秒传过一轮。再跑一次可能产生重复副本（123 会重命名成 xxx(1).mp4）。继续？')) return;
+      // 列表还空着但文本框里有内容：先自动解析一遍，省一次点击
+      if (!H3.items.length) {
+        const txt = (UI.body.querySelector('#pfh-h3-json').value || '').trim();
+        if (txt) { logLine('列表为空，先解析文本框里的内容…'); applyImport(txt); }
+      }
+      const picked = h3Selected();
+      if (!picked.length) { logLine('没有勾选条目：先「读取勾选 / 当前目录」，或在列表上打勾', 'warnc'); return; }
+      const sel = picked.filter(x => h3Hash(x.etag));
+      if (!sel.length) { logLine(`勾选的 ${picked.length} 条都没有 32 位 MD5，123 只认 MD5，没法秒传`, 'bad'); return; }
+      if (sel.length < picked.length) logLine(`跳过 ${picked.length - sel.length} 条缺 MD5 的，只秒传 ${sel.length} 条`, 'warnc');
+
+      const pid = H3.targetId || h3ParentId();
+      const targetName = H3.targetName || '页面当前目录';
+      H3.busy = '秒传'; e.target.disabled = true;
+      const res = { hits: [], misses: [], errors: [] };
+      const dirCache = new Map();
+      let limited = false;
+      try {
+        logLine(`开始秒传 ${sel.length} 条 → ${targetName}（直接打上传判重，不走试探）`);
+        for (let i = 0; i < sel.length; i++) {
+          const it = sel[i];
+          const label = `[${i + 1}/${sel.length}] ${it.path || it.name}`;
+          try {
+            let target = pid;
+            if (it.path && it.path.includes('/')) target = await h3EnsureDir(pid, it.path, dirCache);
+            const r = await h3UploadReq(it, target);
+            if (r.limited) { limited = true; logLine(`  第 ${i + 1} 条撞限流，本轮中止（已处理 ${i} 条）`, 'bad'); break; }
+            if (!r.ok) {
+              res.errors.push({ ...it, code: r.code, msg: r.msg });
+              logLine(`${label} → ❌ ${r.msg || r.code}`, 'bad');
+            } else if (r.reuse) {
+              res.hits.push(it);
+              logLine(`${label} → ✅ 已秒传`, 'ok');
+            } else {
+              res.misses.push(it);
+              logLine(`${label} → ⚠ 云端没有同 MD5 副本，未创建（需真实上传）`, 'warnc');
+            }
+          } catch (err) {
+            res.errors.push({ ...it, msg: err.message });
+            logLine(`${label} → 失败：${err.message}`, 'bad');
+          }
+        }
+        // 结果回填给「下载未命中清单」；executed 置位，避免再点「只对命中项秒传」重复跑
+        H3.probe = { hits: res.hits, misses: res.misses, errors: res.errors, executed: true, direct: true };
+        logLine(`秒传${limited ? '中止' : '完成'}：成功 ${res.hits.length} · 未命中 ${res.misses.length} · 错误 ${res.errors.length} · 间隔 ${H3G.gap}ms`,
+          res.hits.length && !limited ? 'ok' : 'warnc');
+        if (res.misses.length) logLine(`未命中 ${res.misses.length} 条：123 云端没有同 MD5 副本，只能真实上传；可点「下载未命中清单」留档`, 'warnc');
+      } finally {
+        H3.busy = ''; e.target.disabled = false;
+      }
+    };
+
     UI.body.querySelector('#pfh-h3-probe').onclick = async (e) => {
       if (H3.busy) { logLine(`正在「${H3.busy}」中，稍等`, 'warnc'); return; }
       const picked = h3Selected();
@@ -4235,14 +4412,10 @@
       const files = H3.probe.misses
         .map(x => ({ path: x.path || x.name, etag: h3Hash(x.etag), size: Number(x.size) }))
         .filter(x => x.etag);
-      const out = {
-        generatedAt: new Date().toISOString(),
+      const out = portableJson(files, {
         note: '目标 123 云端没有同 etag 副本；补齐文件后可直接再导入本脚本',
-        count: files.length,
-        totalSize: files.reduce((a, b) => a + b.size, 0),
-        files,
         errors: H3.probe.errors,
-      };
+      });
       downloadJsonFile(buildJsonFilename('123未命中', files.length), JSON.stringify(out, null, 2));
       logLine(`已导出未命中 ${files.length} 条（与导出的 JSON 同格式，可再导入）`, 'ok');
     };
@@ -4262,12 +4435,7 @@
     const exportText = () => {
       const { files } = buildExport();
       if (!files.length) return '';
-      return JSON.stringify({
-        generatedAt: new Date().toISOString(),
-        count: files.length,
-        totalSize: files.reduce((a, b) => a + b.size, 0),
-        files,
-      }, null, 2);
+      return JSON.stringify(portableJson(files), null, 2);
     };
 
     UI.body.querySelector('#pfh-h3-export').onclick = () => {
@@ -4309,8 +4477,22 @@
     };
 
     const applyImport = (text) => {
-      if (!text) { logLine('先粘贴 JSON，或用「选择 JSON 文件」', 'warnc'); return; }
+      if (!text) { logLine('先粘贴 JSON，或用「选择 JSON 文件」', 'warnc'); return []; }
       try {
+        // 秒传链接文本（123FSLinkV1/V2$…）：不是 JSON，parse 只会原样返回字符串，必须单独走
+        const linkRows = parseFsLinkText(text);
+        if (linkRows) {
+          if (!linkRows.length) {
+            throw new Error('识别到秒传链接，但取不出 32 位 hex 指纹：V2 若为 Base62 编码本脚本不解码，请改用 JSON');
+          }
+          const items = h3Normalize(linkRows);
+          if (!items.length) throw new Error('秒传链接里没有可用条目（需要 32 位 MD5 + 非零大小）');
+          setItems(items);
+          const nE = items.filter(x => x.etag).length;
+          logLine(`从秒传链接导入 ${items.length} 条${nE < items.length ? `（${items.length - nE} 条缺 MD5）` : ''}`,
+            nE === items.length ? 'ok' : 'warnc');
+          return items;
+        }
         const obj = parse(text);
         const items = h3Normalize(obj);
         if (!items.length) throw new Error('没有解析到文件条目（要 files[] 或数组，每条有 size 和 etag/md5）');
@@ -4318,7 +4500,8 @@
         const nE = items.filter(x => x.etag).length;
         logLine(`导入 ${items.length} 条 · 有 MD5 ${nE} 条${nE < items.length ? ` · 缺 ${items.length - nE} 条` : ''}`, nE === items.length ? 'ok' : 'warnc');
         if (nE < items.length) logLine('缺 MD5 的条目只能列出来，无法参与秒传或导出', 'warnc');
-      } catch (err) { logLine('导入失败：' + err.message, 'bad'); }
+        return items;
+      } catch (err) { logLine('导入失败：' + err.message, 'bad'); return []; }
     };
 
     UI.body.querySelector('#pfh-h3-clearq').onclick = () => {
