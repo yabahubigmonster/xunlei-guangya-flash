@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         迅雷光鸭秒传脚本
 // @namespace    xunlei-guangya-flash
-// @version      2.4.35
+// @version      2.4.36
 // @description  三盘内容指纹秒传助手：在迅雷、光鸭、123 云盘之间互传文件，不下载、不上传完整文件。
 // @author       yabahubigmonster
 // @match        https://pan.xunlei.com/*
@@ -37,7 +37,7 @@
   'use strict';
 
   const LOG_PREFIX = '[迅雷光鸭秒传]';
-  const SCRIPT_VERSION = '2.4.35';   // 与 @version 同步，显示在面板标题，便于确认油猴实际加载的版本
+  const SCRIPT_VERSION = '2.4.36';   // 与 @version 同步，显示在面板标题，便于确认油猴实际加载的版本
   const DEBUG = false;   // true 时把诊断详情打到控制台（含文件名/哈希）；公开使用时保持 false
   const DIAG = false;    // 指纹诊断：把"gcid 从哪来、像不像真 gcid、走了哪条通道"写进面板日志（默认关闭，排查指纹来源时临时打开）
   const QUEUE_KEY = '__CROSS_PAN_FLASH_QUEUE_V1__';
@@ -69,7 +69,7 @@
       listPath: '/nd.bizuserres.s/v1/file/get_file_list', // 列目录，用于选目标文件夹
       listRetries: 2,            // 列目录空结果重试次数：秒存刚入库时列表可能还是空的
       listRetryMs: 1200,         // 空结果重试间隔（×序号递增）
-      capacity: 2,               // 申请令牌的容量参数；2 为当前可用值
+      capacity: 2,               // 申请令牌的容量参数；实测 2026-12-19：改 30（官方网页端值）后 Step1 直接回 112 参数错误，故保持 2（公开客户端同值）
       concurrency: 4,
       delayMs: 300,              // 每条之间的基准间隔
     },
@@ -434,9 +434,9 @@
     const ts = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
     return `${prefix}_${ts}_${count}条.json`;
   }
-  // 便携 JSON：外层与 TgtoDrive / 123FastLink 同构，条目同时保留本家指纹。
+  // 便携 JSON：外层与第三方通用秒传工具同构，条目同时保留本家指纹。
   // 对方只读 files[].path / size / etag，多出来的 gcid、cid 会被忽略；
-  // commonPath 必须留空——TgtoDrive 会把它拼到 path 前面，填了就变成 分类/分类/文件。
+  // commonPath 必须留空——通用工具会把它拼到 path 前面，填了就变成 分类/分类/文件。
   function portableJson(files, extra) {
     const rows = (files || []).filter(x => x && (x.path || x.name));
     const totalSize = rows.reduce((a, b) => a + (Number(b.size) || 0), 0);
@@ -527,6 +527,16 @@
     return (Array.isArray(q) ? q : []).filter(x => x
       && String(x.source || '') !== String(panel || '')
       && (!needMd5 || /^[a-f0-9]{32}$/i.test(String(x.md5 || '').trim())));
+  }
+  // 光鸭批次跑完后队列保留哪些（2.4.36 起：失败条目留队列，方便直接补跑）：
+  //   正常跑完 → 只留本批失败的；中途停止 → 本批失败的 + 不在本批的都留。
+  function gyQueueKeep(stillQ, items, failKeys, stopped) {
+    const batchKey = new Set((items || []).map(queueKey));
+    return (Array.isArray(stillQ) ? stillQ : []).filter(q => {
+      const k = queueKey(q);
+      if (failKeys && failKeys.has(k)) return true;
+      return !!stopped && !batchKey.has(k);
+    });
   }
 
   // ============================================================
@@ -2144,11 +2154,43 @@
     if (GY.targetChosen) return String(GY.targetParentId || '');
     return String(GY.parentId || '');
   }
+  // 光鸭令牌接口（Step1）的「额度类」拒绝：172 上传流量超限 / 173 上传文件大小超过限制。
+  // 2026-12-19 那批 195 条实测：不是按文件打死的硬限额——同一文件两次尝试会在 172↔173 之间变，
+  // 1s 重试也有 16 条直接过 → 更像账号级额度预检的瞬时拒绝，值得拉长间隔多试几次。
+  const GY_QUOTA_RETRY_DELAYS = [3000, 5000, 5000, 8000];   // 172/173 专用退避（ms）：重试 4 次，含首试共 5 次尝试（2.4.36 加一档 8s，挽回偶发 172 用尽）
+  const GY_DOWNSHIFT_COOLDOWN_MS = 10000;             // 额度拒绝降并发的最短间隔（ms），避免一会就一路降到 1
+  function gyQuotaCode(err) {
+    const m = /^Step1 (172|173)\b/.exec(String((err && err.message) || ''));
+    return m ? m[1] : '';
+  }
+  // 2026-12-19 实测（无更高单文件额度的账号）：<=10GiB 的 169 条全过、>10GiB 的 26 条全 173；
+  // 单文件上限属于账号/会员等级（会员额度更高）→ 发请求前绝不按大小拦截；只有服务端 Step1 真的返回 173 +
+  // 「上传文件大小超过限制」且文件 >10GiB（非会员实测参考线）时，才判定为超限：单次即停、不再退避重试、不降并发
+  const GY_OVERSIZE_REF_BYTES = 10 * 1024 * 1024 * 1024;
+  function gyOversizeRejected(err) {
+    const t = String((err && err.message) || '');
+    if (!/^Step1 173\b/.test(t) || !/上传文件大小超过限制/.test(t)) return 0;
+    const m = /fileSize=(\d+)/.exec(t);
+    const sz = m ? Number(m[1]) : 0;
+    return sz > GY_OVERSIZE_REF_BYTES ? sz : 0;
+  }
+  // 172 流量超限降并发后的「试探回升」：不再一降到底、整批趴在并发 1
+  // 距上次 172 满冷却时间、且连续成功达到阈值后回升 1 档；再次撞 172 时阈值翻倍，避免反复试探
+  const GY_RAMP_MIN_OK = 25;
+  const GY_RAMP_MAX_NEED = 200;
+  const GY_RAMP_COOLDOWN_MS = 15000;
+  function gyNextRampNeed(need) { return Math.min(Math.max(Number(need) || 0, GY_RAMP_MIN_OK) * 2, GY_RAMP_MAX_NEED); }
+  function gyRampNeedAfterDown(need, wasRamped) { return wasRamped ? gyNextRampNeed(need) : need; }   // 只有「回升后再次撞 172」才翻倍；初始连续降档不抬高门槛
+  function gyCanRampUp(concNow, concMax, okStreak, need, sinceDownMs) {
+    return concNow < concMax && okStreak >= need && sinceDownMs >= GY_RAMP_COOLDOWN_MS;
+  }
+
   // Step1 申请 token。GCID 分支 res 只放 fileSize；MD5 分支放 {md5,fileSize}
   async function gyToken(item) {
     const md5 = gyNormalizeMd5(item.md5);
     const gcid = String(item.gcid || '').trim().toUpperCase();
     const fileSize = Number(item.size) || 0;
+    if (!(fileSize > 0)) throw new Error('缺少文件大小（size 为空或 0），无法申请上传令牌');
     const body = {
       capacity: CONFIG.guangya.capacity,
       res: gcid ? { fileSize } : { md5, fileSize },
@@ -2160,7 +2202,13 @@
     if (DEBUG) console.log(LOG_PREFIX, '[诊断] Step1 响应:', JSON.stringify(r.payload));
     if (!r.ok) throw new Error(`Step1 HTTP ${r.status}`);
     if (gyIsInstantHit(r.payload)) return { instant: true, via: gcid ? 'gcid' : 'md5' };
-    if (!isSuccess(r.payload, r)) throw new Error(`Step1 ${getCode(r.payload)}: ${getMsg(r.payload)}`);
+    if (!isSuccess(r.payload, r)) {
+      const c = getCode(r.payload);
+      // 112 参数错误类：把请求摘要带在错误里，一眼看出是 size、parentId 还是 capacity 的问题
+      const extra = /^112$/.test(String(c)) ? `（摘要：capacity=${body.capacity} · fileSize=${fileSize} · name ${String(body.name || '').length} 字 · parentId=${body.parentId === '' ? '空' : body.parentId}）`
+        : /^173$/.test(String(c)) ? `（fileSize=${fileSize} 字节 ≈ ${(fileSize / 1073741824).toFixed(2)} GiB）` : '';
+      throw new Error(`Step1 ${c}: ${getMsg(r.payload)}${extra}`);
+    }
     const id = findFirst(r.payload, ['taskId', 'task_id', 'taskID']);
     if (!id) throw new Error('Step1 未返回 taskId');
     return { taskId: String(id), gcid, md5, via: gcid ? 'gcid' : 'md5' };
@@ -2276,7 +2324,7 @@
       d = parse(t);
     }
     if (!d) throw new Error('JSON 解析失败');
-    // 通用格式（TgtoDrive / 123FastLink）的公共前缀：对方导出时 path 是相对短路径，
+    // 通用格式（第三方秒传工具）的公共前缀：对方导出时 path 是相对短路径，
     // 前缀单独放在 commonPath。反向导入时补回，且不重复拼接。
     const cp = (!Array.isArray(d) && d && d.commonPath)
       ? String(d.commonPath).replace(/^\/+|\/+$/g, '') : '';
@@ -2759,7 +2807,7 @@
       if (downloadJsonFile(name, json)) {
         logLine(`已导出 ${name}（${files.length} 条，其中 ${withFp} 条带 gcid）`, withFp === files.length ? 'ok' : 'warnc');
         if (withFp < files.length) logLine('注意：有条目 gcid 为空，这份 JSON 无法秒传。请重新点「读取勾选文件/目录」后再导出。', 'warnc');
-        if (withMd5 < files.length) logLine(`其中 ${withMd5} 条带 MD5：通用格式（TgtoDrive / 123FastLink）只认 MD5，缺 MD5 的条目会被对方跳过；本脚本自己导入不受影响（走 gcid）。`, 'warnc');
+        if (withMd5 < files.length) logLine(`其中 ${withMd5} 条带 MD5：第三方通用秒传工具只认 MD5，缺 MD5 的条目可能被跳过；本脚本自己导入不受影响（走 gcid）。`, 'warnc');
       } else {
         logLine('导出失败，可改用「复制JSON」', 'bad');
       }
@@ -2996,7 +3044,7 @@
         <button class="gh" id="pfh-loadq">读取队列</button>
         <button class="gh" id="pfh-clearqueue">清空队列</button>
       </div>
-      <div class="hint">「读取队列」会跳过光鸭自己存的条目，避免把同一个文件再传回光鸭。</div>
+      <div class="hint">「读取队列」会跳过光鸭自己存的条目，避免把同一个文件再传回光鸭。「下载失败 JSON」（在「开始秒传」旁）导出最近一批失败的条目（含原因），可直接导入或留档。</div>
       <details class="adv">
         <summary>导入 JSON（粘贴或选文件）</summary>
         <textarea id="pfh-json" rows="6" placeholder='[{"name":"x.mkv","size":123,"gcid":"40位","cid":"40位"}]'></textarea>
@@ -3020,6 +3068,7 @@
         <button class="act" id="pfh-start">开始秒传</button>
         <button class="gh" id="pfh-stop">停止</button>
         <button class="gh" id="pfh-clear">清空日志</button>
+        <button class="gh" id="pfh-failjson">下载失败 JSON</button>
       </div>
       <details class="adv" id="pfh-advhdr">
         <summary>高级 / 兜底（凭证或目录捕获失败时才用）</summary>
@@ -3378,6 +3427,35 @@
       logLine(`目标目录已手动设为：${v}`, 'ok');
     };
     refreshTarget();
+    UI.body.querySelector('#pfh-failjson').onclick = () => {
+      let list = (GY.lastFailed || []).map(x => ({ ...x }));
+      let fallback = false;
+      if (!list.length) {
+        // 页面刷新后内存记录没了：退回当前队列里的光鸭可导入条目（跑完一批后队列里只剩失败项）
+        const q = queueFilterFor('guangya', loadQueue(), false);
+        if (q.length) {
+          list = q.map(x => ({
+            name: x.name, path: x.path || x.name, size: Number(x.size) || 0,
+            md5: x.md5 || '', gcid: x.gcid || '', cid: x.cid || '',
+            source: x.source || '', reason: '',
+          }));
+          fallback = true;
+        }
+      }
+      if (!list.length) { logLine('没有可导出的失败条目：本页最近一批没有失败记录，队列也是空的', 'warnc'); return; }
+      // 和「导出 JSON」/ 123「下载未命中清单」同一套 portableJson 结构：补齐后可原样再导入，不用手工改格式
+      const files = list.map(x => ({
+        path: x.path || x.name, name: x.name, size: Number(x.size) || 0,
+        md5: x.md5 || '', gcid: x.gcid || '', cid: x.cid || '',
+      }));
+      const out = portableJson(files, {
+        note: '光鸭这批秒传失败的条目；补好文件/换小版本后可直接再导入本脚本',
+        errors: list.filter(x => x.reason).map(x => ({ name: x.name, reason: x.reason })),
+      });
+      const ok = downloadJsonFile(buildJsonFilename('光鸭失败', files.length), JSON.stringify(out, null, 2));
+      if (ok) logLine(`已导出失败 ${files.length} 条（与导出的 JSON 同格式，可再导入${fallback ? '；取自当前队列，不含失败原因' : ''}）`, 'ok');
+      else logLine('导出失败：浏览器拦了下载', 'warnc');
+    };
     UI.body.querySelector('#pfh-clearqueue').onclick = () => {
       const q = loadQueue();
       if (!q.length) { logLine('队列已经是空的', ''); return; }
@@ -3471,12 +3549,35 @@
       GY.lastImportTarget = { pid, name: targetName };
       logLine(`目标目录：${targetName}${pid ? ` (ID ${pid})` : ' · 根目录'}`, 'ok');
       GY.running = true; GY.stopped = false; UI.start.disabled = true;
-      const sum = { ok: 0, fail: 0, details: [] };
-      logLine(`开始 ${items.length} 条，并发 ${CONFIG.guangya.concurrency}`, 'ok');
+      const sum = { ok: 0, fail: 0, details: [], failItems: [] };
+      const concStart = Math.min(CONFIG.guangya.concurrency, items.length);
+      let concNow = concStart;   // 当前并发：撞到 172/173 额度拒绝降档；持续成功后可按阈值试探回升
+      let lastDownAt = 0;
+      let okStreak = 0;        // 自上次 172 以来连续成功条数（超限失败不计入也不打断）
+      let rampNeed = GY_RAMP_MIN_OK;   // 本轮试探回升所需连续成功数（回升后再次撞 172 才翻倍，初始连续降档不翻倍）
+      let rampedUp = false;    // 是否已试探回升过：用来区分「初始连续降档」与「回升后再次撞 172」
+      const downshift = (code) => {
+        okStreak = 0;
+        const now = Date.now();
+        if (concNow <= 1) {
+          lastDownAt = now;
+          if (rampedUp) { rampNeed = gyRampNeedAfterDown(rampNeed, true); rampedUp = false; }
+          return;
+        }
+        if (now - lastDownAt < GY_DOWNSHIFT_COOLDOWN_MS) return;   // 冷却期内不连降
+        lastDownAt = now;
+        concNow--;
+        if (rampedUp) { rampNeed = gyRampNeedAfterDown(rampNeed, true); rampedUp = false; }
+        logLine(`  光鸭额度受限（${code}），并发自动降为 ${concNow}`, 'warnc');
+      };
+      logLine(`开始 ${items.length} 条，并发 ${concStart}`, 'ok');
       let cur = 0;
       let streakFail = 0;   // 连续失败计数：疑似限流/登录失效时及早停手，别把账号打穿
-      async function worker() {
+      const failKeys = new Set();   // 本批最终失败的条目键：跑完留在队列里，方便直接补跑
+      async function worker(slot) {
         while (cur < items.length && !GY.stopped) {
+          // 降档后多出来的 worker 不退出，休眠待命；若后续试探回升并发，它们能重新接单
+          if (slot >= concNow) { await sleepJ(150); continue; }
           const it = items[cur++];
           const gs = String(it.gcid || '');
           if (DIAG) {
@@ -3485,26 +3586,62 @@
                 : it.md5 ? 'md5' : '无指纹';
             logLine(`[${cur}/${items.length}] ${it.name} | gcid=${gs ? gs.length + '位' + (it.gcidSrc ? '@' + it.gcidSrc : '') : '无'} cid=${it.cid ? '有' : '无'} → ${route}`);
           } else {
-            logLine(`[${cur}/${items.length}] ${it.name} | gcid=${it.gcid ? '有' : '无'} cid=${it.cid ? '有' : '无'}`);
+            logLine(`[${cur}/${items.length}] ${it.name} | gcid=${it.gcid ? '有' : '无'} cid=${it.cid ? '有' : '无'} · size=${Number(it.size) > 0 ? it.size : '缺失'}`);
           }
           let r = null;
           let lastErr = null;
-          for (let attempt = 0; attempt <= 1; attempt++) {
+          let errRetry = 0;      // 普通异常：照旧重试 1 次（约 1s）
+          let quotaRetry = 0;    // 172/173 额度拒绝：单独计数，长退避多试几次（见 GY_QUOTA_RETRY_DELAYS）
+          let lastOversize = false;  // 本条是否因服务端 173 超限而单次即停（不计入连续失败）
+          for (;;) {
             try { r = await gyImportOne(it); lastErr = null; break; }
             catch (e) {
               lastErr = e;
-              if (attempt === 0) { logLine(`  网络异常（${e.message}），1s 后重试一次…`, 'warnc'); await sleepJ(1000); }
+              const qc = gyQuotaCode(e);
+              // 服务端明确 173 大小超限且文件 >10GiB：一次即停（不重试、不降并发）；发请求前不拦截，会员额度高时 Step1 会直接放行
+              const oversize = gyOversizeRejected(e);
+              if (oversize) {
+                lastOversize = true;
+                logLine(`  触发非会员 10 GiB 单文件上限（Step1 173，当前 ${(oversize / 1073741824).toFixed(2)} GiB），单次即停：不重试、不降并发`, 'warnc');
+                break;
+              }
+              if (qc) {
+                downshift(qc);
+                if (quotaRetry < GY_QUOTA_RETRY_DELAYS.length) {
+                  const ms = GY_QUOTA_RETRY_DELAYS[quotaRetry++];
+                  logLine(`  光鸭额度拒绝（${e.message}），${Math.round(ms / 1000)}s 后重试（${quotaRetry}/${GY_QUOTA_RETRY_DELAYS.length}）…`, 'warnc');
+                  await sleepJ(ms);
+                  continue;
+                }
+                break;   // 额度重试用尽 → 记失败
+              }
+              if (errRetry === 0) { errRetry++; logLine(`  网络异常（${e.message}），1s 后重试一次…`, 'warnc'); await sleepJ(1000); continue; }
+              break;
             }
           }
           if (r && r.ok) {
             sum.ok++; streakFail = 0;
+            // 核心：172 降档后不永久趴低——满足冷却+连续成功阈值就把并发试探回升 1 档（至多回到起始并发）
+            if (concNow < concStart) {
+              okStreak++;
+              if (gyCanRampUp(concNow, concStart, okStreak, rampNeed, Date.now() - lastDownAt)) {
+                const needUsed = rampNeed;
+                concNow++;
+                okStreak = 0;
+                rampedUp = true;
+                logLine(`  连续成功 ${needUsed} 条，并发试探回升至 ${concNow}`, '');
+              }
+            }
             logLine(`  ✓ 成功（${r.via || '秒传'}）${r.fileId || ''}`, 'ok');
             sum.details.push({ ok: true, name: it.name, via: r.via || '', reason: '' });
           } else {
-            sum.fail++; streakFail++;
+            sum.fail++;
+            if (!lastOversize) { streakFail++; okStreak = 0; } else streakFail = 0;   // 超限属预期内失败，不计入连续失败也不打断成功计数
             const reason = r ? (r.reason || '未知原因') : ('异常：' + (lastErr ? lastErr.message : '未知'));
             logLine('  ✗ ' + reason, 'bad');
             sum.details.push({ ok: false, name: it.name, reason });
+            sum.failItems.push({ item: it, reason });   // 失败条目完整信息（供「下载失败 JSON」导出）
+            failKeys.add(queueKey(it));
             if (streakFail >= 6) {
               GY.stopped = true;
               logLine(`连续失败 ${streakFail} 次，已自动停止（可能是被限流或登录态失效）。排查后可重新点「开始秒传」。`, 'bad');
@@ -3514,7 +3651,7 @@
           if (CONFIG.guangya.delayMs) await sleepJ(CONFIG.guangya.delayMs);
         }
       }
-      await Promise.all(Array.from({ length: Math.min(CONFIG.guangya.concurrency, items.length) }, () => worker()));
+      await Promise.all(Array.from({ length: concStart }, (_, slot) => worker(slot)));
       GY.running = false; UI.start.disabled = false;
       logLine(`完成：成功 ${sum.ok} / 失败 ${sum.fail}`, sum.fail ? 'warnc' : 'ok');
       if (DIAG) {
@@ -3555,15 +3692,25 @@
       }
       const failed = sum.details.filter(d => !d.ok);
       if (failed.length) logLine(JSON.stringify(failed, null, 2), 'warnc');
-      // 批次结束清队列：正常跑完就整条清空，避免旧条目一直挂着当"待办"；
-      // 中途停止只清本批次的，剩下的留着下次接着跑
+      // 最近一批失败条目（完整字段 + 失败原因），供面板「下载失败 JSON」单独导出
+      GY.lastFailed = sum.failItems.map(x => ({
+        name: x.item.name, path: x.item.path || x.item.name, size: Number(x.item.size) || 0,
+        md5: x.item.md5 || '', gcid: x.item.gcid || '', cid: x.item.cid || '',
+        source: x.item.source || '', reason: x.reason || '',
+      }));
+      if (GY.lastFailed.length) logLine(`失败条目已记录：${GY.lastFailed.length} 条，可点「下载失败 JSON」单独导出`, '');
+      // 批次结束处理队列：失败条目留在队列里，方便补跑（直接「读取队列 → 开始秒传」即可）。
+      //   正常跑完：只保留本批失败的条目，其余清掉；
+      //   中途停止：本批失败的 + 不在本批的条目留着，本批成功的清掉。
       const stillQ = loadQueue();
-      const doneKey = new Set(items.map(queueKey));
-      const keep = GY.stopped ? stillQ.filter(q => !doneKey.has(queueKey(q))) : [];
-      const cleared = stillQ.length - keep.length;
-      if (cleared > 0) {
-        saveQueue(keep);
-        logLine(`已清空队列（${cleared} 条）${keep.length ? `，保留未处理的 ${keep.length} 条` : ''}`, 'ok');
+      const keep = gyQueueKeep(stillQ, items, failKeys, GY.stopped);
+      const removed = stillQ.length - keep.length;
+      if (removed > 0 || keep.length) saveQueue(keep);
+      const keptFail = keep.filter(q => failKeys.has(queueKey(q))).length;
+      if (keep.length) {
+        logLine(`队列已更新：移除 ${removed} 条，保留 ${keep.length} 条${keptFail ? `（其中本批失败待补跑 ${keptFail} 条）` : ''}`, 'ok');
+      } else if (removed > 0) {
+        logLine(`已清空队列（${removed} 条）`, 'ok');
       }
       refreshQueue();
     };
@@ -3769,7 +3916,7 @@
 
   // 123 的 etag 有两种写法：32 位 hex，或 Base62（约 22 字符，官方导出带
   // usesBase62EtagsInExport:true）。后者按 0-9a-zA-Z 字母表还原成 32 位 hex，
-  // 与 TgtoDrive 的 optimized_etag_to_hex 一致：大端，不反转字节。
+  // 与通用工具链的 optimized_etag_to_hex 一致：大端，不反转字节。
   function etagToHex(v, useBase62) {
     const t = String(v || '').trim();
     if (!t) return '';
@@ -3797,7 +3944,7 @@
   function h3Normalize(raw) {
     const arr = Array.isArray(raw) ? raw
       : (raw && Array.isArray(raw.files) ? raw.files : []);
-    // 通用格式的公共前缀（TgtoDrive / 123FastLink 导出）：path 是相对短路径，导入时补回
+    // 通用格式的公共前缀（第三方工具导出）：path 是相对短路径，导入时补回
     const cp = (!Array.isArray(raw) && raw && raw.commonPath)
       ? String(raw.commonPath).replace(/^\/+|\/+$/g, '') : '';
     // 官方导出的 etag 可能是 Base62，靠这个开关判断
