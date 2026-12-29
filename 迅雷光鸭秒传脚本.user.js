@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         迅雷光鸭秒传脚本
 // @namespace    xunlei-guangya-flash
-// @version      2.4.36
+// @version      2.4.37
 // @description  三盘内容指纹秒传助手：在迅雷、光鸭、123 云盘之间互传文件，不下载、不上传完整文件。
 // @author       yabahubigmonster
 // @match        https://pan.xunlei.com/*
@@ -37,7 +37,7 @@
   'use strict';
 
   const LOG_PREFIX = '[迅雷光鸭秒传]';
-  const SCRIPT_VERSION = '2.4.36';   // 与 @version 同步，显示在面板标题，便于确认油猴实际加载的版本
+  const SCRIPT_VERSION = '2.4.37';   // 与 @version 同步，显示在面板标题，便于确认油猴实际加载的版本
   const DEBUG = false;   // true 时把诊断详情打到控制台（含文件名/哈希）；公开使用时保持 false
   const DIAG = false;    // 指纹诊断：把"gcid 从哪来、像不像真 gcid、走了哪条通道"写进面板日志（默认关闭，排查指纹来源时临时打开）
   const QUEUE_KEY = '__CROSS_PAN_FLASH_QUEUE_V1__';
@@ -3752,28 +3752,51 @@
     };
   }
   // ============================================================
-  // 123 全局限速门（AIMD）
+  // 123 全局限速门（保守 AIMD + 60 秒滑动窗口）
   // ------------------------------------------------------------
-  // 123 的 list/new 大约 15 QPS 就回 code 100011，写接口同理，而且是账号级。
-  // 所有请求共用一道闸门：成功就慢慢加速，撞限流就全局冷却（60s 起、翻倍、封顶 5 分钟）
-  // 并把最小间隔拉大；之后靠持续成功再逐步回落。
-  // 比每条各自 sleep 固定值靠谱 —— 固定值要么太慢，要么照样撞墙。
+  // 旧阈值约 15 QPS；2026-12-29 日志里间隔被自动降到 ~102ms（约 10 QPS）
+  // 就触发 code 100011，说明 123 的阈值又收紧了，而且是账号级。
+  // 同日边界诊断：并发 4、约 7.5 次/秒，第 150 次 / 20.3s 触发 100011（60s 窗口峰值 153 次）。
+  // 2.4.37 起：所有请求共用一道闸门，起始 250ms、下限 200ms（≤5 QPS），
+  // 每 20 次成功才 ×0.98；另加 60 秒最多 140 次请求的滑动窗口（贴近实测边界，留最小必要余量）。
+  // 撞限流全局冷却（首次 120s 起、翻倍、封顶 5 分钟）并把间隔 ×1.8；之后靠持续成功缓慢回落。
   // ============================================================
   const H3G = {
-    gap: 150, floor: 80, ceil: 2000,
+    gap: 250, floor: 200, ceil: 2000,
+    winMs: 60000, winMax: 140, recent: [],
     last: 0, cooldownUntil: 0, cooldownMs: 60000,
     okStreak: 0, hitWin: 0, hits: 0,
   };
+  function h3RecentPrune(now) {
+    const cut = now - H3G.winMs;
+    while (H3G.recent.length && H3G.recent[0] <= cut) H3G.recent.shift();
+  }
   async function h3Gate() {
-    const now = Date.now();
-    if (H3G.cooldownUntil > now) {
-      const wait = H3G.cooldownUntil - now;
-      logLine(`  123 冷却中，等 ${Math.ceil(wait / 1000)}s…`, 'warnc');
-      await sleepJ(wait);
+    for (;;) {
+      const now = Date.now();
+      if (H3G.cooldownUntil > now) {
+        const wait = H3G.cooldownUntil - now;
+        logLine(`  123 冷却中，等 ${Math.ceil(wait / 1000)}s…`, 'warnc');
+        await sleepJ(wait);
+        continue;
+      }
+      const wait = H3G.last + H3G.gap - now;
+      if (wait > 0) { await sleepJ(wait); continue; }
+      h3RecentPrune(now);
+      if (H3G.recent.length >= H3G.winMax) {
+        const until = H3G.recent[H3G.recent.length - H3G.winMax] + H3G.winMs;
+        const w = until - now;
+        if (w > 0) {
+          // 滑动窗口满后，每个槽位释放只差几百毫秒；这种短等待静默处理，避免日志刷屏
+          if (w >= 2000) logLine(`  123 请求保护：60 秒内已发 ${H3G.recent.length} 次，等 ${Math.ceil(w / 1000)}s…`, 'warnc');
+          await sleepJ(w);
+          continue;
+        }
+      }
+      H3G.last = now;
+      H3G.recent.push(now);
+      return;
     }
-    const wait = H3G.last + H3G.gap - Date.now();
-    if (wait > 0) await sleepJ(wait);
-    H3G.last = Date.now();
   }
   function h3RateLimited(r) {
     const code = String((r.json && r.json.code) ?? '');
@@ -3783,18 +3806,19 @@
     const n = Date.now();
     if (n - H3G.hitWin > 60000) { H3G.hitWin = n; H3G.hits = 0; }
     H3G.hits++;
+    // cooldownMs 初值 60000，首次翻倍后实际为 120s；之后 240s → 300s 封顶
     H3G.cooldownMs = Math.min(300000, Math.max(60000, H3G.cooldownMs * 2));
     H3G.cooldownUntil = n + H3G.cooldownMs;
-    H3G.gap = Math.min(H3G.ceil, Math.round(H3G.gap * 1.6));
+    H3G.gap = Math.min(H3G.ceil, Math.max(H3G.floor, Math.round(H3G.gap * 1.8)));
     H3G.okStreak = 0;
     logLine(`  123 限流（${why}）→ 全局冷却 ${Math.round(H3G.cooldownMs / 1000)}s，间隔调到 ${H3G.gap}ms`, 'warnc');
     if (H3G.hits === 6) logLine('  60 秒内第 6 次撞限流：当前时段这个量级跑不动，建议少勾一些或换个时间', 'bad');
   }
   function h3Reward() {
     H3G.okStreak++;
-    if (H3G.okStreak % 10 === 0) H3G.gap = Math.max(H3G.floor, Math.round(H3G.gap * 0.97));
-    if (H3G.okStreak % 50 === 0 && H3G.cooldownMs > 60000) {
-      H3G.cooldownMs = Math.max(60000, Math.round(H3G.cooldownMs * 0.9));
+    if (H3G.okStreak % 20 === 0) H3G.gap = Math.max(H3G.floor, Math.round(H3G.gap * 0.98));
+    if (H3G.okStreak % 50 === 0 && H3G.cooldownMs > 120000) {
+      H3G.cooldownMs = Math.max(120000, Math.round(H3G.cooldownMs * 0.9));
     }
   }
   // 123 的 fileId 是 19 位整数，超过 Number.MAX_SAFE_INTEGER。
@@ -4042,7 +4066,7 @@
     const nE = H3.items.filter(x => x.etag).length;
     const bad = H3.items.map((x, i) => ({ x, i })).filter(o => !o.x.etag);
     const rows = H3.showAll ? H3.items.map((x, i) => ({ x, i })) : (bad.length ? bad : H3.items.map((x, i) => ({ x, i })));
-    const head = `<div class="hint" style="margin:2px 0 6px">${n} 个文件 · 有 MD5 ${nE}`
+    const head = `<div class="hint" style="margin:2px 0 6px">${n} 个文件${H3.loading ? '（仍在读取…）' : ''} · 有 MD5 ${nE}`
       + (bad.length ? ` · <span class="bad">${bad.length} 个缺 MD5</span>` : ' · 全部可导出')
       + ` · <a href="#" data-h3-all="1">${H3.showAll ? '只看缺 MD5' : '显示全部'}</a>`
       + rowsToggleLink('data-h3-rows', H3.rowsOpen) + `</div>`;
@@ -4203,12 +4227,15 @@
       .map(x => ({ id: String(x.FileId || x.fileId || ''), name: String(x.FileName || x.fileName || '') }))
       .filter(x => x.id && x.name);
   }
-  async function h3ReadTree(pid, picked, onLog) {
+  async function h3ReadTree(pid, picked, onLog, onFiles) {
     const out = [];
-    const LIMIT_FILES = 5000, LIMIT_DIRS = 300;
-    let dirs = 0;
+    // 只做防失控的兜底，不再限制正常的几千个目录；碰到上限必须明确提示，不能静默截断。
+    const LIMIT_FILES = 200000, LIMIT_DIRS = 20000, MAX_DEPTH = 32;
+    let dirs = 0, cut = '';
     const walk = async (id, prefix, depth) => {
-      if (depth > 8 || dirs > LIMIT_DIRS || out.length > LIMIT_FILES) return;
+      if (depth > MAX_DEPTH) { cut = cut || `目录嵌套超过 ${MAX_DEPTH} 层`; return; }
+      if (dirs >= LIMIT_DIRS) { cut = cut || `目录数达到 ${LIMIT_DIRS}`; return; }
+      if (out.length >= LIMIT_FILES) { cut = cut || `文件数达到 ${LIMIT_FILES}`; return; }
       dirs++;
       const raw = await h3ListAll(id);
       for (const x of raw) {
@@ -4230,10 +4257,15 @@
           etag: h3Hash(x.Etag || x.etag),
           path: prefix ? prefix + '/' + name : name,
         });
-        if (out.length % 20 === 0 && onLog) onLog(`  已读到 ${out.length} 个文件…`);
+        if (out.length % 20 === 0) {
+          if (onLog) onLog(`  已读到 ${out.length} 个文件（已查 ${dirs} 个目录）…`);
+          if (onFiles) onFiles(out.slice());
+        }
       }
     };
     await walk(pid, '', 0);
+    if (cut && onLog) onLog(`注意：读取未完成（${cut}），结果被截断，请反馈或分批勾选`, 'warnc');
+    if (onFiles) onFiles(out.slice());
     return out;
   }
   async function h3CopyText(text) {
@@ -4404,7 +4436,7 @@
         const picked = h3DomPickedNames();
         if (picked.size) logLine(`页面勾选了 ${picked.size} 项，只读这些（文件夹会展开）`);
         else logLine('页面没有勾选，读取当前目录（不递归子目录）');
-        const files = await h3ReadTree(pid, picked, m => logLine(m));
+        const files = await h3ReadTree(pid, picked, (m, c) => logLine(m, c), live => setItems(live));
         if (!files.length && picked.size) logLine('勾选项里没读到文件（可能是空文件夹）', 'warnc');
         if (!files.length) {
           H3.lastError = '这个目录下没有可读的文件（空目录，或全是文件夹）';
